@@ -18,6 +18,7 @@ import {
 } from "./credentials.ts"
 import { readAllClaudeAccounts, type ClaudeAccount } from "./keychain.ts"
 import { initLogger, log } from "./logger.ts"
+import { getClaudeAuthStatus, runClaudeAuthLogin } from "./reauth.ts"
 import { buildUserAgent } from "./signing.ts"
 import { injectBillingHeader } from "./transforms.ts"
 
@@ -77,6 +78,22 @@ function applyCredential(ctx: ExtensionContext): boolean {
         })
         return false
     }
+}
+
+/**
+ * Drive the Claude Code browser OAuth login (`claude auth login`) and re-read
+ * the rotated credentials. Shared by the `/login` flow and the 401 auto-
+ * recovery handler so both re-authenticate through one code path. Returns the
+ * fresh credentials, or null if the login failed or produced no usable token.
+ */
+function reauthViaBrowser(email?: string): ClaudeCredentials | null {
+    if (!runClaudeAuthLogin(email)) return null
+    const accounts = refreshAccountsList()
+    if (accounts.length === 0) return null
+    const persisted = loadPersistedAccountSource()
+    const next = accounts.find((a) => a.source === persisted) ?? accounts[0]
+    setActiveAccountSource(next.source)
+    return getCachedCredentials()
 }
 
 /**
@@ -166,9 +183,16 @@ const extension = async (pi: ExtensionAPI): Promise<void> => {
         async login(callbacks: LoginCallbacks): Promise<OAuthCreds> {
             const latestAccounts = refreshAccountsList()
             if (latestAccounts.length === 0) {
-                throw new Error(
-                    "No Claude Code credentials found. Run `claude` to authenticate first.",
-                )
+                // No stored Claude Code creds at all — log in from scratch.
+                const creds = reauthViaBrowser()
+                if (!creds) {
+                    throw new Error(
+                        "No Claude Code credentials found. Run `claude auth login` first.",
+                    )
+                }
+                syncAuthJson(creds)
+                log("login", { source: "browser", label: "Claude Code" })
+                return toOAuthCreds(creds)
             }
 
             const currentSource =
@@ -199,7 +223,19 @@ const extension = async (pi: ExtensionAPI): Promise<void> => {
             setActiveAccountSource(chosen.source)
             saveAccountSource(chosen.source)
 
-            const creds = getCachedCredentials() ?? chosen.credentials
+            // Use the live token (triggering a silent OAuth refresh). If it is
+            // dead and cannot be refreshed, drive a real browser login rather
+            // than replaying the stale token and reporting a false success.
+            let creds = getCachedCredentials()
+            if (!creds) {
+                log("login_reauth_needed", { source: chosen.source })
+                creds = reauthViaBrowser(getClaudeAuthStatus()?.email)
+            }
+            if (!creds) {
+                throw new Error(
+                    "Claude Code login failed. Run `claude auth login`, then `/login` again.",
+                )
+            }
             syncAuthJson(creds)
             log("login", { source: chosen.source, label: chosen.label })
             return toOAuthCreds(creds)
@@ -241,6 +277,61 @@ const extension = async (pi: ExtensionAPI): Promise<void> => {
     // ANTHROPIC_API_KEY env var or reporting "No API key found".
     pi.on("session_start", async (_event, ctx) => {
         applyCredential(ctx)
+    })
+
+    // Detect when Anthropic actually *rejects* the token at request time.
+    // pi trusts the local expiresAt timestamp, so a revoked-but-not-expired
+    // token silently 401s. Anthropic returns 401 only for authentication
+    // errors (403 = permission, 429 = rate limit), so a 401 on the anthropic
+    // provider uniquely means the credential is bad. Recover through the same
+    // browser-login routine `/login` uses — no duplicated auth logic.
+    let recovering = false
+    pi.on("after_provider_response", async (event, ctx) => {
+        if (event.status !== 401) return
+        if (ctx.model && ctx.model.provider !== PROVIDER_ID) return
+        if (recovering) return
+        recovering = true
+        try {
+            log("auth_rejected", { status: event.status })
+            // A silent OAuth refresh may already fix it (token rotated
+            // elsewhere, or refresh token still valid).
+            let creds = getCachedCredentials()
+            if (!creds) {
+                if (!ctx.hasUI) {
+                    ctx.ui.notify(
+                        "Claude Code auth expired (401). Run `claude auth login`, then `/login`.",
+                        "error",
+                    )
+                    return
+                }
+                const ok = await ctx.ui.confirm(
+                    "Claude Code authentication expired",
+                    "Anthropic rejected the stored token (401). Open the browser to sign in again?",
+                )
+                if (!ok) {
+                    ctx.ui.notify(
+                        "Claude Code auth expired. Run `/login` when ready to re-authenticate.",
+                        "error",
+                    )
+                    return
+                }
+                creds = reauthViaBrowser(getClaudeAuthStatus()?.email)
+            }
+            if (creds) {
+                syncAuthJson(creds)
+                applyCredential(ctx)
+                ctx.ui.notify("Re-authenticated with Claude Code.", "info")
+                log("auth_recovered", {})
+            } else {
+                ctx.ui.notify(
+                    "Claude Code re-login failed. Run `claude auth login` manually.",
+                    "error",
+                )
+                log("auth_recovery_failed", {})
+            }
+        } finally {
+            recovering = false
+        }
     })
 
     // Inject the Claude Code billing header so requests bill against the
